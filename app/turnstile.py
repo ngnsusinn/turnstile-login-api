@@ -67,7 +67,7 @@ async def _run_login_flow(username: str, password: str) -> dict[str, Any]:
                             );
                             return i && i.value && i.value.length > 0;
                         }""",
-                        timeout=15_000,
+                        timeout=60_000,
                     )
                     turnstile_token = await page.evaluate(
                         """() => {
