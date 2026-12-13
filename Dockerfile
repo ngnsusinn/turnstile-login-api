@@ -5,7 +5,6 @@ ENV PYTHONUNBUFFERED=1 \
     DISPLAY=:99 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
-# --- System deps cho Chromium + Xvfb ---
 RUN apt-get update && apt-get install -y --no-install-recommends \
         xvfb x11-utils ca-certificates fonts-liberation wget \
         libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \
@@ -21,11 +20,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --prefer-binary --retries 5 --timeout 60 \
         -r requirements.txt
 
-# Chỉ cài browser, KHÔNG chạy install-deps (ta đã cài tay ở trên)
-RUN patchright install chromium \
-    && rm -rf /root/.cache
+RUN patchright install chromium && rm -rf /root/.cache
 
-# --- Non-root user ---
 RUN useradd -m -u 1000 appuser \
     && mkdir -p /ms-playwright \
     && chown -R appuser:appuser /app /ms-playwright
