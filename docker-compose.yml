@@ -1,0 +1,11 @@
+services:
+  turnstile-login-api:
+    image: ghcr.io/CHANGE_ME/turnstile-login-api:latest
+    # build: .            # bỏ comment nếu muốn build local
+    container_name: turnstile-login-api
+    ports:
+      - "8000:8000"
+    shm_size: "1gb"        # Chromium cần shm; hoặc dựa vào --disable-dev-shm-usage
+    restart: unless-stopped
+    environment:
+      - DISPLAY=:99
