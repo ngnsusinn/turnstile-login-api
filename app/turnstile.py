@@ -124,31 +124,95 @@ async def _run_login_flow(username: str, password: str) -> dict[str, Any]:
                     }
 
                 # Step 2: wait for and extract the Turnstile response token.
-                logger.info("[TURNSTILE] Waiting for response token")
+                
+                # Step 2: wait for and extract the Turnstile response token.
+                logger.info(
+                    "[TURNSTILE] Token wait started | url=%s | title=%s",
+                    page.url,
+                    await page.title(),
+                )
+
                 token_wait_start = time.monotonic()
+
                 try:
                     await page.wait_for_function(
                         """() => {
-                            const input = document.querySelector(
-                                'input[name="cf-turnstile-response"]'
+                            const fields = document.querySelectorAll(
+                                'input[name="cf-turnstile-response"], ' +
+                                'textarea[name="cf-turnstile-response"]'
                             );
-                            return input && input.value && input.value.length > 0;
+
+                            return Array.from(fields).some(
+                                el => typeof el.value === 'string' && el.value.trim().length > 0
+                            );
                         }""",
-                        timeout=180_000,
+                        timeout=60_000,
+                        polling=1000,
                     )
+
                     turnstile_token = await page.evaluate(
                         """() => {
-                            const input = document.querySelector(
-                                'input[name="cf-turnstile-response"]'
+                            const fields = Array.from(document.querySelectorAll(
+                                'input[name="cf-turnstile-response"], ' +
+                                'textarea[name="cf-turnstile-response"]'
+                            ));
+
+                            const field = fields.find(
+                                el => typeof el.value === 'string' && el.value.trim().length > 0
                             );
-                            return input ? input.value : null;
+
+                            return field ? field.value.trim() : null;
                         }"""
                     )
+
                 except Exception:
+                    # Collect DOM diagnostics without exposing the actual token.
+                    try:
+                        diagnostics = await page.evaluate(
+                            """() => {
+                                const selector =
+                                    'input[name="cf-turnstile-response"], ' +
+                                    'textarea[name="cf-turnstile-response"]';
+
+                                const fields = Array.from(document.querySelectorAll(selector));
+
+                                return {
+                                    url: location.origin + location.pathname,
+                                    title: document.title,
+                                    readyState: document.readyState,
+                                    inputCount: document.querySelectorAll(
+                                        'input[name="cf-turnstile-response"]'
+                                    ).length,
+                                    textareaCount: document.querySelectorAll(
+                                        'textarea[name="cf-turnstile-response"]'
+                                    ).length,
+                                    valueLengths: fields.map(el => el.value.length),
+                                    iframeOrigins: Array.from(document.querySelectorAll('iframe'))
+                                        .map(el => {
+                                            try {
+                                                return new URL(el.src).origin;
+                                            } catch {
+                                                return 'unknown';
+                                            }
+                                        })
+                                };
+                            }"""
+                        )
+                    except Exception as diagnostic_error:
+                        diagnostics = {
+                            "diagnostic_error": type(diagnostic_error).__name__
+                        }
+
+                    logger.error(
+                        "[TURNSTILE] Token diagnostics: %s",
+                        diagnostics,
+                    )
+
                     logger.exception(
-                        "[TURNSTILE] Failed waiting for/extracting token | elapsed=%.2fs",
+                        "[TURNSTILE] Failed waiting for token | elapsed=%.2fs",
                         time.monotonic() - token_wait_start,
                     )
+
                     return {
                         "success": False,
                         "stage": "extract_turnstile_token",
@@ -160,7 +224,7 @@ async def _run_login_flow(username: str, password: str) -> dict[str, Any]:
                     return {
                         "success": False,
                         "stage": "extract_turnstile_token",
-                        "error": "empty token",
+                        "error": "Empty Turnstile token",
                     }
 
                 logger.info(
@@ -169,6 +233,7 @@ async def _run_login_flow(username: str, password: str) -> dict[str, Any]:
                     token_fingerprint(turnstile_token),
                     time.monotonic() - token_wait_start,
                 )
+
 
                 # Step 3: submit the login request immediately after token extraction.
                 request_data = {"username": username, "password": password}
