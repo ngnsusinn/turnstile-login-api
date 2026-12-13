@@ -94,3 +94,193 @@ async def _run_login_flow(username: str, password: str) -> dict[str, Any]:
 
                 # Step 1: handle Turnstile.
                 logger.info("[TURNSTILE] Starting challenge handling")
+                bypass_start = time.monotonic()
+                try:
+                    bypass_ok = await Solver.expectAndBypass(
+                        page,
+                        backend="patchright",
+                        max_attempts=6,
+                    )
+                except Exception:
+                    logger.exception("[TURNSTILE] Bypass raised an exception")
+                    return {
+                        "success": False,
+                        "stage": "bypass_exception",
+                        "error": "Turnstile bypass exception; inspect server logs",
+                    }
+
+                logger.info(
+                    "[TURNSTILE] Bypass finished | success=%s | elapsed=%.2fs",
+                    bypass_ok,
+                    time.monotonic() - bypass_start,
+                )
+
+                if not bypass_ok:
+                    logger.warning("[TURNSTILE] Bypass failed")
+                    return {
+                        "success": False,
+                        "stage": "bypass",
+                        "error": "Turnstile bypass failed",
+                    }
+
+                # Step 2: wait for and extract the Turnstile response token.
+                logger.info("[TURNSTILE] Waiting for response token")
+                token_wait_start = time.monotonic()
+                try:
+                    await page.wait_for_function(
+                        """() => {
+                            const input = document.querySelector(
+                                'input[name="cf-turnstile-response"]'
+                            );
+                            return input && input.value && input.value.length > 0;
+                        }""",
+                        timeout=180_000,
+                    )
+                    turnstile_token = await page.evaluate(
+                        """() => {
+                            const input = document.querySelector(
+                                'input[name="cf-turnstile-response"]'
+                            );
+                            return input ? input.value : null;
+                        }"""
+                    )
+                except Exception:
+                    logger.exception(
+                        "[TURNSTILE] Failed waiting for/extracting token | elapsed=%.2fs",
+                        time.monotonic() - token_wait_start,
+                    )
+                    return {
+                        "success": False,
+                        "stage": "extract_turnstile_token",
+                        "error": "Could not obtain Turnstile token; inspect server logs",
+                    }
+
+                if not turnstile_token:
+                    logger.error("[TURNSTILE] Token is empty")
+                    return {
+                        "success": False,
+                        "stage": "extract_turnstile_token",
+                        "error": "empty token",
+                    }
+
+                logger.info(
+                    "[TURNSTILE] Token acquired | length=%d | fingerprint=%s | wait=%.2fs",
+                    len(turnstile_token),
+                    token_fingerprint(turnstile_token),
+                    time.monotonic() - token_wait_start,
+                )
+
+                # Step 3: submit the login request immediately after token extraction.
+                request_data = {"username": username, "password": password}
+                logger.info(
+                    "[PORTAL] Preparing POST | url=%s | username=%s | fields=%s",
+                    LOGIN_URL,
+                    mask_username(username),
+                    list(request_data.keys()),
+                )
+                logger.info(
+                    "[PORTAL] Sending login POST | turnstile_fingerprint=%s",
+                    token_fingerprint(turnstile_token),
+                )
+
+                post_start = time.monotonic()
+                try:
+                    response = await page.request.post(
+                        LOGIN_URL,
+                        data=request_data,
+                        headers={"x-turnstile-token": turnstile_token},
+                        timeout=30_000,
+                    )
+                except Exception:
+                    logger.exception(
+                        "[PORTAL] POST failed | elapsed=%.2fs",
+                        time.monotonic() - post_start,
+                    )
+                    return {
+                        "success": False,
+                        "stage": "http_request",
+                        "error": "Portal login request failed; inspect server logs",
+                    }
+
+                status = response.status
+                logger.info(
+                    "[PORTAL] Response received | status=%d | elapsed=%.2fs",
+                    status,
+                    time.monotonic() - post_start,
+                )
+
+                try:
+                    body = await response.json()
+                except Exception:
+                    body = (await response.text())[:2000]
+
+                # Log response data with credential/token fields redacted.
+                if isinstance(body, (dict, list)):
+                    logger.info("[PORTAL] Response data: %s", sanitize_data(body))
+                else:
+                    logger.info(
+                        "[PORTAL] Response body is non-JSON | length=%d | preview=%s",
+                        len(body),
+                        body[:500],
+                    )
+
+                if status != 200:
+                    logger.warning("[PORTAL] Login returned non-200 status=%d", status)
+                    return {
+                        "success": False,
+                        "stage": "login_http",
+                        "status": status,
+                        "body": body,
+                    }
+
+                # Step 4: return the JWT to the caller/job store, but never log it.
+                if isinstance(body, dict) and body.get("token"):
+                    logger.info("[PORTAL] Login response contains token; authentication succeeded")
+                    return {
+                        "success": True,
+                        "status": status,
+                        "token": body["token"],
+                        "message": body.get("message"),
+                        "raw": body,
+                    }
+
+                logger.warning("[PORTAL] HTTP 200 but no token found in response")
+                return {
+                    "success": False,
+                    "stage": "login_logic",
+                    "status": status,
+                    "body": body,
+                    "error": "no token in response",
+                }
+
+            finally:
+                logger.info("[BROWSER] Closing browser context")
+                await context.close()
+
+    except Exception:
+        logger.exception("[LOGIN] Browser/login flow failed")
+        return {
+            "success": False,
+            "stage": "browser",
+            "error": "Browser/login flow failed; inspect server logs",
+        }
+
+    finally:
+        shutil.rmtree(profile_dir, ignore_errors=True)
+        logger.info(
+            "[LOGIN] Flow finished | elapsed=%.2fs",
+            time.monotonic() - flow_start,
+        )
+
+
+async def login_and_get_token(username: str, password: str) -> dict[str, Any]:
+    """Serialize browser sessions and log time spent waiting for the semaphore."""
+    logger.info("[JOB] Waiting for login semaphore")
+    semaphore_start = time.monotonic()
+
+    async with _SEMAPHORE:
+        logger.info(
+            "[JOB] Login semaphore acquired | waited=%.2fs",
+            time.monotonic() - semaphore_start,
+        )
+        return await _run_login_flow(username, password)
