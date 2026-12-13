@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -7,58 +7,33 @@ ENV PYTHONUNBUFFERED=1 \
 
 # --- System deps cho Chromium + Xvfb ---
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        xvfb \
-        x11-utils \
-        ca-certificates \
-        fonts-liberation \
-        libasound2 \
-        libatk-bridge2.0-0 \
-        libatk1.0-0 \
-        libatspi2.0-0 \
-        libcairo2 \
-        libcups2 \
-        libdbus-1-3 \
-        libdrm2 \
-        libgbm1 \
-        libglib2.0-0 \
-        libgtk-3-0 \
-        libnspr4 \
-        libnss3 \
-        libpango-1.0-0 \
-        libx11-6 \
-        libxcb1 \
-        libxcomposite1 \
-        libxdamage1 \
-        libxext6 \
-        libxfixes3 \
-        libxkbcommon0 \
-        libxrandr2 \
-        wget \
+        xvfb x11-utils ca-certificates fonts-liberation wget \
+        libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \
+        libcairo2 libcups2 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0 \
+        libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 \
+        libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 \
+        libxrandr2 libxshmfence1 libxss1 libxtst6 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# --- Python deps ---
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# --- Patchright browser ---
+# Chỉ cài browser, KHÔNG chạy install-deps (ta đã cài tay ở trên)
 RUN patchright install chromium \
-    && patchright install-deps chromium \
-    && rm -rf /var/lib/apt/lists/* /root/.cache
+    && rm -rf /root/.cache
 
 # --- Non-root user ---
 RUN useradd -m -u 1000 appuser \
     && mkdir -p /ms-playwright \
     && chown -R appuser:appuser /app /ms-playwright
 
-# --- App code ---
 COPY --chown=appuser:appuser app/ ./app/
 COPY --chown=appuser:appuser entrypoint.sh ./entrypoint.sh
 RUN chmod +x ./entrypoint.sh
 
 USER appuser
-
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
