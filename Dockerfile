@@ -2,9 +2,9 @@ FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    DISPLAY=:99 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
+# Xvfb: màn hình ảo để Chromium chạy "headed" mà không cần GUI thật.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         xvfb x11-utils ca-certificates fonts-liberation wget \
         libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \

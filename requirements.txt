@@ -3,3 +3,4 @@ uvicorn[standard]==0.34.0
 patchright==1.64.4
 deflare==1.0
 pydantic>=2.13,<2.14
+python-multipart==0.0.20
