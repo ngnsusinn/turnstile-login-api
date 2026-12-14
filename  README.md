@@ -144,7 +144,9 @@ Image đã cài sẵn Chromium + Xvfb; không cần map `DISPLAY`.
 | ----------------------- | -------------------------- | ------------------------------------------------------------ |
 | `PORTAL_URL`            | `https://portal.ut.edu.vn` | URL portal                                                    |
 | `PORTAL_TIMEZONE`       | `Asia/Ho_Chi_Minh`         | Múi giờ trình duyệt (Cloudflare chặn nếu lệch với IP)          |
-| `LOGIN_TIMEOUT_SECONDS` | `90`                       | Thời gian chờ response đăng nhập từ SPA                       |
+| `TURNSTILE_TIMEOUT_SECONDS` | `300`                  | Thời gian tối đa chờ Turnstile nhả token (máy yếu cần lâu)     |
+| `TURNSTILE_RETRY_SECONDS`   | `12`                   | Nhịp bấm lại nút Đăng nhập khi SPA báo chưa xác minh xong      |
+| `LOGIN_ATTEMPTS`        | `1`                        | Số lần chạy lại toàn bộ flow khi vẫn fail Turnstile            |
 | `NAV_TIMEOUT_MS`        | `60000`                    | Timeout mở trang portal                                       |
 | `FORM_TIMEOUT_MS`       | `60000`                    | Timeout chờ form đăng nhập hiện ra                             |
 | `HEADLESS`              | *(tắt)*                    | `1` = chạy headless thuần (Turnstile sẽ fail trên portal này)  |
@@ -166,6 +168,15 @@ Image đã cài sẵn Chromium + Xvfb; không cần map `DISPLAY`.
   portal (ví dụ container mặc định UTC). Vì vậy app luôn emulate
   `PORTAL_TIMEZONE` (mặc định `Asia/Ho_Chi_Minh`) và bật SwiftShader
   (`--enable-unsafe-swiftshader`) để có WebGL trên máy chủ/container không GPU.
+- Cloudflare đôi khi chọn subdomain challenge chỉ có bản ghi IPv6
+  (`brunhild.challenges.cloudflare.com`); app map mọi
+  `*.challenges.cloudflare.com` sang một IP anycast IPv4 có thể resolve được.
+- Trên máy yếu (SBC ARM 4 core, 1.8GB RAM) Turnstile có thể mất 1–5 phút mới nhả
+  token, trong khi SPA chỉ chờ 30s → app **chờ token qua DOM**
+  (`input[name="cf-turnstile-response"]`) rồi mới bấm Đăng nhập, và retry nếu
+  SPA báo lỗi xác minh. Vì vậy request `/login` có thể kéo dài vài phút trên
+  phần cứng yếu; tăng `TURNSTILE_TIMEOUT_SECONDS` nếu cần. Nên chạy 1 request
+  đồng thời và tránh để thiết bị quá tải.
 - Nếu `HEADLESS=1` hoặc máy không có Xvfb: API vẫn chạy nhưng portal sẽ trả
   lỗi `stage: "turnstile"` — đó là giới hạn của Cloudflare, hãy cài Xvfb.
 - Chỉ nên dùng cho mục đích hợp lệ (đăng nhập tài khoản của chính bạn).

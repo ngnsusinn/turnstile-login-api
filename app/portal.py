@@ -14,6 +14,19 @@ never receives a Turnstile token, so the UI flow has to be driven for real.
 
 The browser is headed because Turnstile refuses to complete in headless mode;
 :mod:`app.display` hides it behind a virtual X display so no GUI is required.
+
+Practical observations baked into this module:
+
+* Headless Chromium never completes Turnstile -> always headed (Xvfb hides it).
+* Browsers whose timezone differs from the visitor's IP location get stuck in
+  the challenge -> ``timezone_id`` is forced to ``PORTAL_TIMEZONE``.
+* Some Cloudflare challenge-platform subdomains are published IPv6-only while
+  the machine has no IPv6 -> those names are mapped to a reachable IPv4 anycast
+  address in Chromium (``--host-resolver-rules``).
+* Weak/loaded machines (small ARM boards) need longer than the SPA's internal
+  30s wait to solve the challenge -> when the SPA reports a verification
+  failure, the submit button is clicked again until Cloudflare hands the token
+  over (the SPA then submits immediately from its cache).
 """
 
 from __future__ import annotations
@@ -25,6 +38,7 @@ import logging
 import os
 import random
 import shutil
+import socket
 import tempfile
 import time
 from typing import Any
@@ -51,13 +65,38 @@ PORTAL_TIMEZONE = os.getenv("PORTAL_TIMEZONE", "Asia/Ho_Chi_Minh")
 
 NAV_TIMEOUT_MS = int(os.getenv("NAV_TIMEOUT_MS", "60000"))
 FORM_TIMEOUT_MS = int(os.getenv("FORM_TIMEOUT_MS", "60000"))
-LOGIN_TIMEOUT_SECONDS = float(os.getenv("LOGIN_TIMEOUT_SECONDS", "90"))
+
+#: How long to keep trying the verification step (slow machines can need
+#: minutes) and how often to press "Đăng nhập" again while it is pending.
+TURNSTILE_TIMEOUT_SECONDS = float(os.getenv("TURNSTILE_TIMEOUT_SECONDS", "300"))
+TURNSTILE_RETRY_SECONDS = float(os.getenv("TURNSTILE_RETRY_SECONDS", "12"))
+
+#: Extra full login attempts (fresh browser) when verification still failed.
+LOGIN_ATTEMPTS = max(1, int(os.getenv("LOGIN_ATTEMPTS", "1")))
+
 DEBUG_SCREENSHOTS_DIR = os.getenv("DEBUG_SCREENSHOTS_DIR", "").strip()
 
 USERNAME_INPUT = 'input[name="username"]'
 PASSWORD_INPUT = 'input[name="password"]'
 SUBMIT_BUTTON = 'button[type="submit"]'
 ALERT_SELECTOR = '[role="alert"], .MuiAlert-message, .Toastify__toast-body'
+
+#: Cloudflare's widget writes the issued token into this hidden input inside the
+#: SPA's widget container. Reading the DOM is essential here: Playwright's
+#: ``page.evaluate`` runs in an isolated JS world, so page globals such as
+#: ``window.turnstile`` and injected init-script variables are *not* visible,
+#: while the DOM is shared with the SPA.
+TOKEN_INPUT_SELECTOR = 'input[name="cf-turnstile-response"]'
+
+#: Cloudflare publishes some of its Turnstile challenge-platform subdomains
+#: (e.g. ``brunhild.challenges.cloudflare.com``) as IPv6-only. The widget picks
+#: one at random, so IPv4-only machines regularly fail to load it and Turnstile
+#: never initialises. All those names are served by the same anycast addresses,
+#: hence every ``*.challenges.cloudflare.com`` name is mapped onto a resolvable
+#: address in Chromium. The list is resolved at runtime; only these fallbacks
+#: are hardcoded for the case where DNS is unavailable.
+CHALLENGE_PLATFORM_HOSTS = ("challenges.cloudflare.com", "hagen.challenges.cloudflare.com")
+CHALLENGE_PLATFORM_FALLBACK_IPS = ("104.18.94.41", "104.18.95.41")
 
 #: Statuses the portal returns when it wants a second factor instead of a JWT.
 OTP_REQUIRED_STATUSES = {2002, 2003, 2004}
@@ -110,13 +149,34 @@ def sanitize_data(data: Any) -> Any:
     return data
 
 
+def _challenge_platform_ip() -> str:
+    """IPv4 anycast address that serves Cloudflare's challenge platform."""
+    for name in CHALLENGE_PLATFORM_HOSTS:
+        try:
+            infos = socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)
+        except OSError:
+            continue
+        for info in infos:
+            address = str(info[4][0])
+            if address:
+                return address
+    return CHALLENGE_PLATFORM_FALLBACK_IPS[0]
+
+
+def _host_resolver_rules() -> str:
+    """Force every Cloudflare challenge subdomain onto a reachable IPv4 host."""
+    return f"MAP *.challenges.cloudflare.com {_challenge_platform_ip()}"
+
+
 async def _launch_context(playwright, display: DisplayInfo):
     """Launch a headed Chromium (hidden behind the virtual display)."""
     profile_dir = tempfile.mkdtemp(prefix="ut-login-profile-")
+    resolver_rules = await asyncio.to_thread(_host_resolver_rules)
     logger.info(
-        "[BROWSER] Launching Chromium | headless=%s | profile=%s",
+        "[BROWSER] Launching Chromium | headless=%s | profile=%s | resolver=%s",
         display.headless,
         profile_dir,
+        resolver_rules,
     )
     try:
         context = await playwright.chromium.launch_persistent_context(
@@ -130,6 +190,7 @@ async def _launch_context(playwright, display: DisplayInfo):
                 # Containers/servers have no GPU: allow Chromium's bundled
                 # SwiftShader so WebGL exists (Cloudflare Turnstile needs it).
                 "--enable-unsafe-swiftshader",
+                f"--host-resolver-rules={resolver_rules}",
                 "--window-size=1920,1080",
             ],
         )
@@ -221,6 +282,61 @@ async def _type_credentials(page, username: str, password: str) -> None:
     logger.info("[PORTAL] Credentials typed | username=%s", mask_username(username))
 
 
+async def _token_from_dom(page) -> str | None:
+    """Return the Turnstile token Cloudflare stored in the widget container."""
+    try:
+        token = await page.evaluate(
+            """(selector) => {
+                for (const input of document.querySelectorAll(selector)) {
+                    if (input && typeof input.value === 'string' && input.value) return input.value;
+                }
+                return null;
+            }""",
+            TOKEN_INPUT_SELECTOR,
+        )
+    except Exception:
+        return None
+    return token if isinstance(token, str) and token else None
+
+
+async def _wait_for_verification_token(page) -> str | None:
+    """Wait until Cloudflare hands a token to the SPA's Turnstile widget.
+
+    Slow machines (small ARM boards, loaded servers) can need minutes while the
+    SPA only waits 30s internally. Waiting for the token *before* pressing
+    "Đăng nhập" avoids that trap: once it exists the SPA has it cached and
+    submits immediately.
+    """
+    started = time.monotonic()
+    deadline = started + TURNSTILE_TIMEOUT_SECONDS
+    clicked_widget = False
+
+    logger.info(
+        "[TURNSTILE] Waiting for the verification token (up to %ss)",
+        int(TURNSTILE_TIMEOUT_SECONDS),
+    )
+    while time.monotonic() < deadline:
+        token = await _token_from_dom(page)
+        if token:
+            logger.info(
+                "[TURNSTILE] Token ready | length=%d | fingerprint=%s | waited=%.2fs",
+                len(token),
+                token_fingerprint(token),
+                time.monotonic() - started,
+            )
+            return token
+
+        if not clicked_widget:
+            clicked_widget = await _click_verification_widget(page)
+        await page.wait_for_timeout(1000)
+
+    logger.warning(
+        "[TURNSTILE] No token after %ss; submitting anyway",
+        int(TURNSTILE_TIMEOUT_SECONDS),
+    )
+    return None
+
+
 class _LoginWatcher:
     """Observe the SPA's own login POST (no request is issued by this process)."""
 
@@ -246,14 +362,14 @@ class _LoginWatcher:
         return await asyncio.wait_for(asyncio.shield(self._future), timeout)
 
 
-async def _await_login(page, watcher: _LoginWatcher):
-    """Wait for the login response, aborting early on a Turnstile failure toast."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + LOGIN_TIMEOUT_SECONDS
-    clicked = False
+async def _await_login(page, watcher: _LoginWatcher, submit):
+    """Wait for the SPA's login POST, retrying the click while verification pends."""
+    deadline = time.monotonic() + TURNSTILE_TIMEOUT_SECONDS
+    clicked_widget = False
+    last_submit = time.monotonic()
 
     while True:
-        remaining = deadline - loop.time()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise asyncio.TimeoutError
 
@@ -265,12 +381,20 @@ async def _await_login(page, watcher: _LoginWatcher):
 
         alerts = await _read_alerts(page)
         if _turnstile_blocked(alerts):
-            raise TurnstileBlocked(alerts[-1])
+            # The SPA gave up on its internal 30s wait. The widget keeps working
+            # in the background on slow machines, so press "Đăng nhập" again; by
+            # then the SPA has the token cached and submits immediately.
+            if time.monotonic() - last_submit >= TURNSTILE_RETRY_SECONDS:
+                logger.info(
+                    "[TURNSTILE] Verification still pending (%.0fs); clicking submit again",
+                    time.monotonic() - last_submit,
+                )
+                await submit()
+                last_submit = time.monotonic()
+            continue
 
-        # An interactive verification widget may show up mid-flight: click it
-        # exactly like the user would, but only once.
-        if not clicked:
-            clicked = await _click_verification_widget(page)
+        if not clicked_widget:
+            clicked_widget = await _click_verification_widget(page)
 
 
 def _parse_envelope(envelope_status, http_status: int, data: Any) -> dict[str, Any]:
@@ -321,28 +445,36 @@ async def _login_like_user(page, username: str, password: str) -> dict[str, Any]
     """Fill the real form, click "Đăng nhập" and read the resulting JWT."""
     watcher = _LoginWatcher(page)
 
+    async def submit() -> None:
+        await page.click(SUBMIT_BUTTON)
+
     await _type_credentials(page, username, password)
+    await _wait_for_verification_token(page)
     logger.info("[PORTAL] Submitting the login form")
-    submit_start = time.monotonic()
-    await page.click(SUBMIT_BUTTON)
+    submitted_at = time.monotonic()
+    await submit()
 
     try:
-        response = await _await_login(page, watcher)
-    except TurnstileBlocked as blocked:
-        logger.error("[TURNSTILE] Verification did not complete: %s", blocked)
-        await _save_screenshot(page, "turnstile")
-        return {
-            "success": False,
-            "stage": "turnstile",
-            "error": "Không thể hoàn tất bước xác minh Cloudflare Turnstile",
-        }
+        response = await _await_login(page, watcher, submit)
     except asyncio.TimeoutError:
-        logger.error("[PORTAL] No login response within %ss", LOGIN_TIMEOUT_SECONDS)
+        alerts = await _read_alerts(page)
+        if _turnstile_blocked(alerts):
+            logger.error(
+                "[TURNSTILE] Verification did not complete within %ss",
+                int(TURNSTILE_TIMEOUT_SECONDS),
+            )
+            await _save_screenshot(page, "turnstile")
+            return {
+                "success": False,
+                "stage": "turnstile",
+                "error": "Không thể hoàn tất bước xác minh Cloudflare Turnstile",
+            }
+        logger.error("[PORTAL] No login response within %ss", int(TURNSTILE_TIMEOUT_SECONDS))
         await _save_screenshot(page, "timeout")
         return {
             "success": False,
             "stage": "timeout",
-            "error": f"Portal không phản hồi trong {int(LOGIN_TIMEOUT_SECONDS)}s",
+            "error": f"Portal không phản hồi trong {int(TURNSTILE_TIMEOUT_SECONDS)}s",
         }
 
     http_status = response.status
@@ -360,7 +492,7 @@ async def _login_like_user(page, username: str, password: str) -> dict[str, Any]
         "[PORTAL] Login response received | http=%d | portal_status=%s | elapsed=%.2fs",
         http_status,
         envelope_status,
-        time.monotonic() - submit_start,
+        time.monotonic() - submitted_at,
     )
     logger.info("[PORTAL] Response data: %s", sanitize_data(data))
 
@@ -455,7 +587,8 @@ async def _run_login_flow(username: str, password: str) -> dict[str, Any]:
             "Kiểm tra `patchright install chromium` và Xvfb trên máy chủ.",
         }
     finally:
-        await _close_context(context, profile_dir)
+        if context is not None or profile_dir is not None:
+            await _close_context(context, profile_dir)
         logger.info("[LOGIN] Flow finished | elapsed=%.2fs", time.monotonic() - start)
 
 
@@ -469,4 +602,16 @@ async def login_and_get_token(username: str, password: str) -> dict[str, Any]:
             "[JOB] Login semaphore acquired | waited=%.2fs",
             time.monotonic() - waiting_since,
         )
-        return await _run_login_flow(username, password)
+        result: dict[str, Any] = {}
+        for attempt in range(1, LOGIN_ATTEMPTS + 1):
+            result = await _run_login_flow(username, password)
+            if result.get("success") or result.get("stage") != "turnstile":
+                break
+            if attempt < LOGIN_ATTEMPTS:
+                logger.warning(
+                    "[TURNSTILE] Attempt %d/%d failed; retrying with a fresh browser session",
+                    attempt,
+                    LOGIN_ATTEMPTS,
+                )
+                await asyncio.sleep(2.0)
+        return result
